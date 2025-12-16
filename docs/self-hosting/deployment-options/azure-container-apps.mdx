@@ -1,0 +1,330 @@
+---
+title: "Deploying Infisical on Azure"
+description: "Guide to deploy Infisical on Azure using Azure Container Apps."
+---
+
+# Infisical on Azure — Baseline Deployment
+This guide walks through deploying a **single-region, production-adjacent Infisical instance on Azure** using managed infrastructure and Azure Container Apps.
+
+The goal is to provide a **clear, defensible baseline** that balances simplicity with production realism — suitable for evaluation, internal use, or as a foundation for more advanced architectures.
+
+## What You’re Building
+
+By the end of this guide, you will have:
+
+- A stateless Infisical backend running on Azure Container Apps
+- Managed PostgreSQL for durable state
+- Managed Redis for caching and coordination
+- A public HTTPS endpoint with autoscaling and zero VM management
+
+This architecture intentionally separates **stateful services** (Postgres, Redis) from the **application layer** (Infisical), allowing you to scale, restart, or redeploy Infisical without data loss.
+
+## Workflow
+
+This deployment follows a simple, layered workflow:
+
+1. Provision managed state (PostgreSQL and Redis)
+2. Create a container environment for application runtime
+3. Generate cryptographic secrets required by Infisical
+4. Deploy Infisical as a stateless service
+5. Apply minimal hardening for real-world usage
+
+Each layer builds on the previous one, keeping infrastructure concerns separated from application runtime and configuration.
+
+## Audience & Scope
+
+### Intended Audience
+This guide is designed for:
+- Platform engineers and DevOps teams
+- Security engineers evaluating Infisical
+- Teams that want **managed state** (database and cache) with a **stateless application layer**
+
+### Scope & Next Steps
+
+This guide focuses on establishing a **single-region baseline deployment** of Infisical on Azure using managed services.
+
+For production-grade configurations and advanced scenarios, refer to the following guides:
+- [Production Hardening](../guides/production-hardening)
+- [High Availability & Replication](../guides/replication)
+
+These guides build naturally on top of the deployment outlined here.
+
+---
+## Naming Conventions
+
+This guide uses explicit values in commands for clarity.
+If you plan to adapt this deployment across environments, you may define the following variables to reduce repetition.
+```bash
+LOCATION="centralus"
+RG="infisical-rg3"
+PREFIX="infisical"
+```
+
+---
+
+## Prerequisites
+You will need an Azure subscription with permissions to create resource groups, managed databases, Redis caches, and Container Apps.
+
+```bash
+brew update
+brew install azure-cli
+az version
+az login --use-device-code
+```
+
+---
+
+## Provision a Resource Group
+
+This resource group will contain all Azure resources created in this guide.
+
+```bash
+az group create \
+  --name infisical-rg3 \
+  --location centralus
+```
+
+---
+
+## Provision PostgreSQL
+
+This PostgreSQL server provides durable storage for Infisical data.
+
+<Warning>
+  This uses public access for speed. In production, this should be private/VNet-integrated.
+</Warning>
+### Create Server
+
+```bash
+az postgres flexible-server create \
+  --resource-group infisical-rg3 \
+  --name infisical-pg3 \
+  --location centralus \
+  --sku-name Standard_D2s_v3 \
+  --tier GeneralPurpose \
+  --storage-size 128 \
+  --version 14 \
+  --admin-user infisicaladmin \
+  --admin-password <SECURE_PASSWORD> \
+  --public-access 0.0.0.0
+```
+<Info>
+  Replace <code>&lt;SECURE_PASSWORD&gt;</code> with a strong password of your choosing.
+  You will need this password later when constructing the PostgreSQL connection string.
+</Info>
+
+### Create Database
+
+```bash
+az postgres flexible-server db create \
+  --resource-group infisical-rg3 \
+  --server-name infisical-pg3 \
+  --database-name infisical
+```
+
+### Connection String
+
+```plaintext
+postgresql://infisicaladmin:<PASSWORD>@infisical-pg3.postgres.database.azure.com:5432/infisical?sslmode=require
+```
+
+---
+
+## Provision Redis
+
+Redis is required by Infisical for caching and runtime coordination.
+
+### Create Redis Cache
+<Info>
+  Azure Redis Cache provisioning can take up to <strong>30 minutes</strong>.
+  It is normal for the resource to remain in a provisioning state during this time.
+</Info>
+
+
+```bash
+az redis create \
+  --resource-group infisical-rg3 \
+  --name infisical-redis-rg3-central-001 \
+  --location centralus \
+  --sku Basic \
+  --vm-size C1
+```
+
+### Retrieve Redis Key
+<Info>
+  Save both the primary and secondary Redis keys.
+  Either key can be used in the Redis connection string, and you will need one of them in the next step.
+</Info>
+
+```bash
+az redis list-keys \
+  --resource-group infisical-rg3 \
+  --name infisical-redis-rg3-central-001
+```
+
+### Redis Connection String
+
+```plaintext
+rediss://:<REDIS_KEY>@infisical-redis-rg3-central-001.redis.cache.windows.net:6380
+```
+
+---
+
+## Create the Container Apps Environment
+<Info>
+  Creating an Azure Container Apps environment may take several minutes.
+  This step provisions underlying networking, logging, and control plane resources.
+</Info>
+
+This environment hosts the Infisical container and manages ingress and scaling.
+
+### Register Providers
+
+```bash
+az provider register --namespace Microsoft.Web
+az provider register --namespace Microsoft.App
+az provider register --namespace Microsoft.OperationalInsights
+```
+
+### Create Environment
+
+```bash
+az containerapp env create \
+  --name infisical-env3 \
+  --resource-group infisical-rg3 \
+  --location centralus
+```
+
+---
+
+## Generate Application Secrets
+
+These secrets are required for encrypting data and signing authentication tokens.
+
+### Generate Encryption Key
+
+<Warning>
+  <code>ENCRYPTION_KEY</code> must be exactly <strong>32 bytes</strong>.
+
+  Using an incorrect key length will cause Infisical to fail at runtime.
+</Warning>
+
+
+
+
+```bash
+NEW_ENCRYPTION_KEY=$(openssl rand -hex 16)
+```
+
+### Generate Auth Secret
+
+```bash
+NEW_AUTH_SECRET=$(openssl rand -base64 32)
+```
+
+---
+
+## Deploy Infisical
+
+This deploys the Infisical backend as a stateless container application.
+
+```bash
+az containerapp create \
+  --name infisical \
+  --resource-group infisical-rg3 \
+  --environment infisical-env3 \
+  --image infisical/infisical:v0.154.6 \
+  --target-port 8080 \
+  --ingress external \
+  --min-replicas 1 \
+  --max-replicas 5 \
+  --env-vars \
+    DB_CONNECTION_URI="postgresql://infisicaladmin:<PASSWORD>@infisical-pg3.postgres.database.azure.com:5432/infisical?sslmode=require" \
+    REDIS_URL="rediss://:<REDIS_KEY>@infisical-redis-rg3-central-001.redis.cache.windows.net:6380" \
+    NODE_ENV=production \
+    ENCRYPTION_KEY="$NEW_ENCRYPTION_KEY" \
+    AUTH_SECRET="$NEW_AUTH_SECRET"
+```
+<Info>
+  Replace <code>&lt;PASSWORD&gt;</code> with the PostgreSQL admin password you set when creating the database.
+  Replace <code>&lt;REDIS_KEY&gt;</code> with one of the Redis access keys retrieved in the previous step.
+</Info>
+
+---
+
+## Verify Deployment
+
+At this point, Infisical should be running and accessible over HTTPS.
+
+Retrieve the public endpoint for your Container App:
+
+```bash
+az containerapp show \
+  --name infisical \
+  --resource-group infisical-rg3 \
+  --query properties.configuration.ingress.fqdn \
+  -o tsv
+```
+
+---
+
+## Minimal Production Hardening
+
+This deployment establishes a functional baseline. Before using Infisical in a real environment, apply the following **minimum hardening steps**.
+
+These changes are intentionally lightweight and can be applied without modifying the underlying architecture.
+
+---
+
+### Configure `SITE_URL`
+
+Set the public URL of your Infisical instance. This is required for:
+- OAuth flows
+- Email links
+- Correct redirect behavior
+
+```bash
+az containerapp update \
+  --name infisical \
+  --resource-group infisical-rg3 \
+  --set-env-vars \
+    SITE_URL="https://<YOUR_CONTAINERAPP_FQDN>"
+    ```
+
+### Disable Telemetry
+
+For regulated or privacy-sensitive environments, telemetry can be disabled.
+```bash
+az containerapp update \
+  --name infisical \
+  --resource-group infisical-rg3 \
+  --set-env-vars \
+    TELEMETRY_ENABLED=false
+    ```
+    
+### Reduce Token Lifetimes
+
+Shorter token lifetimes reduce blast radius in the event of credential compromise.
+```bash
+az containerapp update \
+  --name infisical \
+  --resource-group infisical-rg3 \
+  --set-env-vars \
+    JWT_AUTH_LIFETIME=15m \
+    JWT_REFRESH_LIFETIME=24h \
+    JWT_SERVICE_LIFETIME=1h
+    ```
+
+### Apply Changes
+
+Environment variable updates create a new revision. Trigger a restart to apply all changes.
+```bash
+az containerapp update \
+  --name infisical \
+  --resource-group infisical-rg3 \
+  --set
+```
+
+For a complete production-ready configuration — including networking, security, and operational best practices — see:
+
+[Production Hardening](/self-hosting/guides/production-hardening)
